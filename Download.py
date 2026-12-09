@@ -124,15 +124,20 @@ def download_course_contents(target_page, semester, course_name, subfolder=None)
         cleaned = re.sub(r'[\\/*?:"<>|]', "", value).strip()
         return default if cleaned in {"", ".", ".."} else cleaned
 
-    def _unique_path(path: str) -> str:
-        # Keep every file when one course has several resources with the same title
-        if not os.path.exists(path):
-            return path
-        stem, ext = os.path.splitext(path)
-        n = 2
-        while os.path.exists(f"{stem} ({n}){ext}"):
-            n += 1
-        return f"{stem} ({n}){ext}"
+    # Re-runs skip files already on disk; same-titled resources get numbered copies
+    name_counts = {}
+
+    def _reserve_path(path: str):
+        n = name_counts.get(path, 0)
+        name_counts[path] = n + 1
+        if n:
+            stem, ext = os.path.splitext(path)
+            path = f"{stem} ({n + 1}){ext}"
+        stem = os.path.splitext(path)[0]
+        # Inline resources may have been saved earlier with a fallback extension
+        if any(os.path.exists(p) for p in (path, stem + ".txt", stem + ".html")):
+            return None
+        return path
 
     clean_semester = _safe_segment(semester, "unknown-semester")
     clean_course = _safe_segment(course_name, "unknown-course")
@@ -171,7 +176,10 @@ def download_course_contents(target_page, semester, course_name, subfolder=None)
         if not clean_filename.lower().endswith(('.pdf', '.txt', '.docx', '.xlsx', '.py')):
             clean_filename += extension
 
-        file_path = _unique_path(os.path.join(target_dir, clean_filename))
+        file_path = _reserve_path(os.path.join(target_dir, clean_filename))
+        if file_path is None:
+            print(f"Skipping (already downloaded): {clean_filename}")
+            continue
         print(f"Downloading: {os.path.basename(file_path)} ...")
 
         try:
