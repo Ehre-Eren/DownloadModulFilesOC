@@ -52,19 +52,39 @@ def get_available_courses(page):
                         // Ascend to the parent card container
                         let card = el.closest('.card') || el.closest('[class*="course"]') || el.parentElement;
                         
-                        // Search for the actual hyperlink (like the yellow arrow button) inside the card
-                        let linkNode = card.querySelector('a');
+                        // One card can list several professors, each with its own Moodle course link
+                        let linkNodes = [...card.querySelectorAll('a.header-link-moodle, a.docent-link-moodle')]
+                            .filter(a => /^https?:/.test(a.href));
                         
-                        // Decide what element to interact with
-                        let clickTarget = linkNode ? linkNode : card;
-                        const customId = 'course-target-' + Math.random().toString(36).substr(2, 9);
-                        clickTarget.setAttribute('data-custom-id', customId);
+                        // Pair each course link with the professor it belongs to
+                        const seenLinks = new Set();
+                        let sources = [];
+                        linkNodes.forEach(a => {
+                            if (seenLinks.has(a.href)) return;
+                            seenLinks.add(a.href);
+                            const person = a.closest('.docent-list');
+                            const professor = person && person.querySelector('.personcard')
+                                ? person.querySelector('.personcard').innerText.trim()
+                                : "";
+                            sources.push({ url: a.href, professor: professor });
+                        });
+                        
+                        // Fallback: no explicit course link, keep a clickable target
+                        let selector = "";
+                        if (sources.length === 0) {
+                            let linkNode = card.querySelector('a');
+                            let clickTarget = linkNode ? linkNode : card;
+                            const customId = 'course-target-' + Math.random().toString(36).substr(2, 9);
+                            clickTarget.setAttribute('data-custom-id', customId);
+                            selector = `[data-custom-id="${customId}"]`;
+                        }
                         
                         results.push({
                             semester: currentSemester,
                             name: name,
-                            selector: `[data-custom-id="${customId}"]`,
-                            url: linkNode ? linkNode.href : ""
+                            selector: selector,
+                            sources: sources,
+                            urls: sources.map(s => s.url)
                         });
                     }
                 }
@@ -74,7 +94,8 @@ def get_available_courses(page):
             const uniqueResults = [];
             const seenNames = new Set();
             results.forEach(r => {
-                const uniqueKey = r.semester + '-' + r.name;
+                // Include the course links so a module's cards are compared by target, not just name
+                const uniqueKey = r.semester + '-' + r.name + '-' + (r.urls || []).join(',');
                 if (!seenNames.has(uniqueKey)) {
                     seenNames.add(uniqueKey);
                     uniqueResults.push(r);
@@ -86,7 +107,7 @@ def get_available_courses(page):
     """)
     return extracted_data
 
-def download_course_contents(target_page, semester, course_name):
+def download_course_contents(target_page, semester, course_name, subfolder=None):
     print("Waiting for Moodle course contents to load...")
     # Allow up to 25 seconds for Moodle to finish generating the DOM tree
     target_page.wait_for_selector("li.modtype_resource", timeout=25000)
@@ -103,9 +124,21 @@ def download_course_contents(target_page, semester, course_name):
         cleaned = re.sub(r'[\\/*?:"<>|]', "", value).strip()
         return default if cleaned in {"", ".", ".."} else cleaned
 
+    def _unique_path(path: str) -> str:
+        # Keep every file when one course has several resources with the same title
+        if not os.path.exists(path):
+            return path
+        stem, ext = os.path.splitext(path)
+        n = 2
+        while os.path.exists(f"{stem} ({n}){ext}"):
+            n += 1
+        return f"{stem} ({n}){ext}"
+
     clean_semester = _safe_segment(semester, "unknown-semester")
     clean_course = _safe_segment(course_name, "unknown-course")
     target_dir = os.path.join(DOWNLOAD_DIR, clean_semester, clean_course)
+    if subfolder:
+        target_dir = os.path.join(target_dir, _safe_segment(subfolder, "unknown-professor"))
     os.makedirs(target_dir, exist_ok=True)
 
     for item in resource_items:
@@ -138,8 +171,8 @@ def download_course_contents(target_page, semester, course_name):
         if not clean_filename.lower().endswith(('.pdf', '.txt', '.docx', '.xlsx', '.py')):
             clean_filename += extension
 
-        file_path = os.path.join(target_dir, clean_filename)
-        print(f"Downloading: {clean_filename} ...")
+        file_path = _unique_path(os.path.join(target_dir, clean_filename))
+        print(f"Downloading: {os.path.basename(file_path)} ...")
 
         try:
             # Extended timeout to 15 seconds to prevent premature failure on slow connections
@@ -264,13 +297,20 @@ def main():
                     selected_course = courses[choice_idx]
                     print(f"\nSelected: {selected_course['name']} ({selected_course['semester']})")
                     
-                    target_url = selected_course.get("url", "")
-                    
+                    sources = selected_course.get("sources") or []
+                    if not sources and selected_course.get("url", "").startswith("http"):
+                        sources = [{"url": selected_course["url"], "professor": ""}]
+
                     # 1. Approach: Direct URL Navigation (Fastest & Safest)
-                    if target_url and target_url.startswith("http"):
-                        print("Navigating directly to extracted course link...")
-                        page.goto(target_url)
-                        download_course_contents(page, selected_course["semester"], selected_course["name"])
+                    if sources:
+                        # Split into one folder per professor only when a module has several
+                        split_by_prof = len(sources) > 1
+                        for source in sources:
+                            target_url = source["url"]
+                            subfolder = source.get("professor") if split_by_prof else None
+                            print(f"Navigating directly to extracted course link: {target_url}")
+                            page.goto(target_url)
+                            download_course_contents(page, selected_course["semester"], selected_course["name"], subfolder)
                     
                     # 2. Approach: Fallback to physical interaction if JS hides the URL
                     else:
